@@ -234,7 +234,7 @@ function Manager() {
         <img src={logo} alt="Logo CEIC" />
         <p className="manager-eyebrow">CEIC · GESTIÓN</p>
         <h1>Iniciar sesión</h1>
-        <label>Correo o usuario<input type="text" autoComplete="username" value={login.username} onChange={(event) => setLogin({ ...login, username: event.target.value })} required /></label>
+        <label>Correo<input type="text" autoComplete="username" value={login.username} onChange={(event) => setLogin({ ...login, username: event.target.value })} required /></label>
         <label>Contraseña<input type="password" autoComplete="current-password" value={login.password} onChange={(event) => setLogin({ ...login, password: event.target.value })} required /></label>
         {loginError && <p className="manager-error" role="alert">{loginError}</p>}
         <button className="manager-primary" disabled={busy}>{busy ? 'Ingresando...' : 'Ingresar'}</button>
