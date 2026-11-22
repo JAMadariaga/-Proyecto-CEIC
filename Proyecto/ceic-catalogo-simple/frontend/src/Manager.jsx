@@ -4,9 +4,33 @@ import logo from '/logo.png'
 import { formatPrecio } from './talleres'
 
 const EMPTY_FORM = { nombre: '', apellido: '', correo: '', password: '', id_taller: '', descripcion: '', direccion: '', name: '', description: '', price: '', stock: '0', workshop_id: '', image: null, activo: true, tipo: 'producto', currentPassword: '', newPassword: '', confirmPassword: '' }
+
+const formatIsoLocal = (date) => {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+const getPresetRange = (days) => {
+  const end = new Date()
+  const start = new Date(end)
+  start.setDate(end.getDate() - (days - 1))
+  return { from: formatIsoLocal(start), to: formatIsoLocal(end), preset: days }
+}
+
+const formatShortDate = (isoDate) => {
+  if (!isoDate) return '—'
+  const [, month, day] = isoDate.split('-')
+  return `${day}/${month}`
+}
 async function responseData(response) {
   const data = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(data.error || 'No se pudo completar la operación')
+  if (!response.ok) {
+    const error = new Error(data.error || 'No se pudo completar la operación')
+    error.status = response.status
+    throw error
+  }
   return data
 }
 
@@ -29,6 +53,13 @@ function Manager() {
   const [products, setProducts] = useState([])
   const [stats, setStats] = useState(null)
   const [qrSource, setQrSource] = useState('feria')
+  const [qrRange, setQrRange] = useState(() => getPresetRange(7))
+  const [qrSourceFilter, setQrSourceFilter] = useState('')
+  const [showVisitorsSeries, setShowVisitorsSeries] = useState(true)
+  const [showQrSeries, setShowQrSeries] = useState(true)
+  const [qrAnalytics, setQrAnalytics] = useState(null)
+  const [qrAnalyticsKey, setQrAnalyticsKey] = useState('')
+  const [qrAnalyticsError, setQrAnalyticsError] = useState('')
   const qrCanvasRef = useRef(null)
   const [search, setSearch] = useState('')
   const [workshopFilter, setWorkshopFilter] = useState('')
@@ -38,6 +69,19 @@ function Manager() {
   const [loadingData, setLoadingData] = useState(true)
   const [notice, setNotice] = useState('')
 
+  const clearSession = (errorMessage = '') => {
+    localStorage.removeItem('ceic_token')
+    setToken('')
+    setProfile(null)
+    setProducts([])
+    setUsers([])
+    setWorkshops([])
+    setStats(null)
+    setModal(null)
+    setNotice('')
+    if (errorMessage) setLoginError(errorMessage)
+  }
+
   useEffect(() => {
     if (!token) return
     requestApi(token, '/api/me')
@@ -46,9 +90,7 @@ function Manager() {
         setSection(data.role === 'admin' ? 'dashboard' : 'workshop')
       })
       .catch(() => {
-        localStorage.removeItem('ceic_token')
-        setToken('')
-        setProfile(null)
+        clearSession()
       })
       .finally(() => setChecking(false))
   }, [token])
@@ -65,16 +107,102 @@ function Manager() {
       setUsers(nextUsers)
       setProducts(nextProducts)
       setStats(nextStats)
-    }).catch((error) => setNotice(error.message)).finally(() => setLoadingData(false))
+    }).catch((error) => {
+      if (error.status === 401) clearSession('Tu sesión fue cerrada porque la contraseña cambió o expiró. Inicia sesión nuevamente.')
+      else setNotice(error.message)
+    }).finally(() => setLoadingData(false))
   }, [profile, token])
+
+  const qrQueryKey = `${qrRange.from}|${qrRange.to}|${qrSourceFilter}`
+  const qrAnalyticsLoading = Boolean(profile?.role === 'admin' && qrRange.from && qrRange.to && qrAnalyticsKey !== qrQueryKey && !qrAnalyticsError)
+
+  useEffect(() => {
+    if (!profile || profile.role !== 'admin' || !token) return
+    if (!qrRange.from || !qrRange.to) return
+    let cancelled = false
+    const params = new URLSearchParams({ from: qrRange.from, to: qrRange.to })
+    if (qrSourceFilter) params.set('source', qrSourceFilter)
+    requestApi(token, `/api/admin/qr-analytics?${params.toString()}`)
+      .then((data) => {
+        if (!cancelled) {
+          setQrAnalytics(data)
+          setQrAnalyticsError('')
+          setQrAnalyticsKey(qrQueryKey)
+        }
+      })
+      .catch((error) => {
+        if (cancelled) return
+        if (error.status === 401) {
+          clearSession('Tu sesión fue cerrada porque la contraseña cambió o expiró. Inicia sesión nuevamente.')
+        } else {
+          setQrAnalyticsError(error.message || 'No se pudo cargar la gráfica')
+        }
+      })
+    return () => { cancelled = true }
+  }, [profile, token, qrRange.from, qrRange.to, qrSourceFilter, qrQueryKey])
 
   useEffect(() => {
     if (profile?.role !== 'user' || !profile.workshop) return
     requestApi(token, '/api/my/products')
       .then(setProducts)
-      .catch((error) => setNotice(error.message))
+      .catch((error) => {
+        if (error.status === 401) clearSession('Tu sesión fue cerrada porque la contraseña cambió o expiró. Inicia sesión nuevamente.')
+        else setNotice(error.message)
+      })
       .finally(() => setLoadingData(false))
   }, [profile, token])
+
+  useEffect(() => {
+    if (!token || !profile) return
+
+    const verifySession = () => {
+      if (profile.role === 'admin' && section === 'dashboard') {
+        const params = new URLSearchParams({ from: qrRange.from, to: qrRange.to })
+        if (qrSourceFilter) params.set('source', qrSourceFilter)
+        Promise.all([
+          requestApi(token, '/api/admin/stats'),
+          requestApi(token, `/api/admin/qr-analytics?${params.toString()}`),
+        ])
+          .then(([nextStats, nextAnalytics]) => {
+            setStats(nextStats)
+            setQrAnalytics(nextAnalytics)
+          })
+          .catch((error) => {
+            if (error.status === 401) {
+              clearSession('Tu sesión fue cerrada porque la contraseña cambió o expiró. Inicia sesión nuevamente.')
+            }
+          })
+      } else {
+        requestApi(token, '/api/me')
+          .catch((error) => {
+            if (error.status === 401) {
+              clearSession('Tu sesión fue cerrada porque la contraseña cambió o expiró. Inicia sesión nuevamente.')
+            }
+          })
+      }
+    }
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') verifySession()
+    }
+    const handleStorage = (event) => {
+      if (event.key === 'ceic_token' && !event.newValue) {
+        clearSession('Tu sesión fue cerrada desde otra pestaña.')
+      }
+    }
+
+    const interval = setInterval(verifySession, 10000)
+    window.addEventListener('focus', verifySession)
+    document.addEventListener('visibilitychange', handleVisibility)
+    window.addEventListener('storage', handleStorage)
+
+    return () => {
+      clearInterval(interval)
+      window.removeEventListener('focus', verifySession)
+      document.removeEventListener('visibilitychange', handleVisibility)
+      window.removeEventListener('storage', handleStorage)
+    }
+  }, [token, profile, section, qrRange.from, qrRange.to, qrSourceFilter])
 
   const filteredWorkshops = useMemo(() => workshops.filter((item) =>
     `${item.nombre} ${item.descripcion || ''}`.toLowerCase().includes(search.toLowerCase())), [workshops, search])
@@ -129,12 +257,7 @@ function Manager() {
 
   const logout = async () => {
     try { await requestApi(token, '/api/logout', { method: 'POST' }) } catch { /* token is removed locally either way */ }
-    localStorage.removeItem('ceic_token')
-    setToken('')
-    setProfile(null)
-    setProducts([])
-    setUsers([])
-    setWorkshops([])
+    clearSession()
   }
 
   const openForm = (type, item = null) => {
@@ -199,7 +322,11 @@ function Manager() {
       setModal(null)
       setNotice('Cambios guardados correctamente')
     } catch (error) {
-      setNotice(error.message)
+      if (error.status === 401 && (modal?.type !== 'password' || error.message === 'No autorizado')) {
+        clearSession('Tu sesión fue cerrada porque la contraseña cambió o expiró. Inicia sesión nuevamente.')
+      } else {
+        setNotice(error.message)
+      }
     } finally {
       setBusy(false)
     }
@@ -222,7 +349,11 @@ function Manager() {
       if (profile.role === 'admin') await refresh('stats')
       setNotice('Registro eliminado')
     } catch (error) {
-      setNotice(error.message)
+      if (error.status === 401) {
+        clearSession('Tu sesión fue cerrada porque la contraseña cambió o expiró. Inicia sesión nuevamente.')
+      } else {
+        setNotice(error.message)
+      }
     }
   }
 
@@ -288,7 +419,17 @@ function Manager() {
 
           {section === 'dashboard' && profile.role === 'admin' && <>
             <div className="manager-stats">
-              {[['Talleres', stats?.workshops], ['Usuarios', stats?.users], ['Productos y servicios', stats?.products]].map(([label, value]) => <article key={label}><span>{label}</span><strong>{value ?? '—'}</strong></article>)}
+              {[
+                ['Talleres', stats?.workshops],
+                ['Usuarios', stats?.users],
+                ['Productos y servicios', stats?.products],
+                ['En línea ahora', stats?.onlineVisitors],
+              ].map(([label, value]) => (
+                <article key={label} className={label === 'En línea ahora' ? 'manager-stat-live' : ''}>
+                  <span>{label}</span>
+                  <strong>{value ?? '—'}</strong>
+                </article>
+              ))}
             </div>
             <h2>Administración</h2>
             <div className="manager-shortcuts">
@@ -318,6 +459,21 @@ function Manager() {
                 </div>
               </div>
             </section>
+            <QrAnalyticsCard
+              analytics={qrAnalytics}
+              onlineVisitors={stats?.onlineVisitors ?? qrAnalytics?.onlineVisitors ?? 0}
+              loading={qrAnalyticsLoading}
+              error={qrAnalyticsError}
+              range={qrRange}
+              onSelectPreset={(days) => { setQrAnalyticsError(''); setQrRange(getPresetRange(days)) }}
+              onChangeDate={(field, value) => { setQrAnalyticsError(''); setQrRange((prev) => ({ ...prev, [field]: value, preset: null })) }}
+              sourceFilter={qrSourceFilter}
+              onChangeSource={(value) => { setQrAnalyticsError(''); setQrSourceFilter(value) }}
+              showVisitors={showVisitorsSeries}
+              onToggleVisitors={setShowVisitorsSeries}
+              showQr={showQrSeries}
+              onToggleQr={setShowQrSeries}
+            />
           </>}
 
           {section === 'workshop' && profile.role === 'user' && <>
@@ -452,6 +608,224 @@ function Field({ label, children }) {
 
 function CheckField({ label, checked, onChange }) {
   return <label className="manager-check"><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />{label}</label>
+}
+
+function QrAnalyticsCard({
+  analytics,
+  onlineVisitors,
+  loading,
+  error,
+  range,
+  onSelectPreset,
+  onChangeDate,
+  sourceFilter,
+  onChangeSource,
+  showVisitors,
+  onToggleVisitors,
+  showQr,
+  onToggleQr,
+}) {
+  const series = analytics?.series || []
+  const maxVal = Math.max(
+    1,
+    ...series.map((item) => Math.max(
+      showVisitors ? (item.visitors ?? 0) : 0,
+      showQr ? (item.qrScans ?? 0) : 0,
+    )),
+  )
+  const yTicks = [maxVal, Math.round(maxVal / 2), 0]
+  const labelStep = series.length > 20 ? Math.ceil(series.length / 10) : series.length > 12 ? 2 : 1
+  const bestDay = series.reduce((best, item) => {
+    const score = (item.visitors ?? 0) + (item.qrScans ?? 0)
+    const bestScore = best ? (best.visitors ?? 0) + (best.qrScans ?? 0) : -1
+    return score > bestScore ? item : best
+  }, null)
+  const formatDelta = (pct) => ({
+    cls: pct > 0 ? 'is-up' : pct < 0 ? 'is-down' : 'is-flat',
+    text: pct > 0 ? `+${pct}%` : `${pct}%`,
+  })
+  const qrDelta = formatDelta(analytics?.changePct ?? 0)
+  const visitsDelta = formatDelta(analytics?.visitsChangePct ?? 0)
+  const maxSourceTotal = Math.max(1, ...(analytics?.bySource || []).map((s) => s.total))
+
+  return (
+    <section className="manager-qr manager-analytics">
+      <div className="analytics-header">
+        <div>
+          <div className="analytics-title-row">
+            <h2>Personas en el catálogo y escaneos QR por día</h2>
+            <span className="analytics-live-pill">
+              <i aria-hidden="true" /> {onlineVisitors} en línea ahora
+            </span>
+          </div>
+          <p>
+            {analytics
+              ? `Comparativa diaria del ${formatShortDate(analytics.range.from)} al ${formatShortDate(analytics.range.to)} (variación vs ${formatShortDate(analytics.previousRange.from)} – ${formatShortDate(analytics.previousRange.to)})`
+              : 'Compara las personas que visitan el catálogo y los escaneos QR día por día'}
+          </p>
+        </div>
+        <div className="analytics-presets" role="group" aria-label="Rango rápido">
+          {[7, 14, 30].map((days) => (
+            <button
+              key={days}
+              type="button"
+              className={range.preset === days ? 'active' : ''}
+              onClick={() => onSelectPreset(days)}
+            >
+              {days} días
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="analytics-controls">
+        <label>
+          <span>Desde</span>
+          <input
+            type="date"
+            value={range.from}
+            max={range.to}
+            onChange={(event) => onChangeDate('from', event.target.value)}
+          />
+        </label>
+        <label>
+          <span>Hasta</span>
+          <input
+            type="date"
+            value={range.to}
+            min={range.from}
+            onChange={(event) => onChangeDate('to', event.target.value)}
+          />
+        </label>
+        <label>
+          <span>Origen QR</span>
+          <select value={sourceFilter} onChange={(event) => onChangeSource(event.target.value)}>
+            <option value="">Todos los orígenes</option>
+            {(analytics?.sources || []).map((src) => (
+              <option key={src} value={src}>{src}</option>
+            ))}
+          </select>
+        </label>
+        <div className="analytics-toggles">
+          <label className="analytics-toggle">
+            <input
+              type="checkbox"
+              checked={showVisitors}
+              onChange={(event) => onToggleVisitors(event.target.checked)}
+            />
+            <span>Personas por día</span>
+          </label>
+          <label className="analytics-toggle">
+            <input
+              type="checkbox"
+              checked={showQr}
+              onChange={(event) => onToggleQr(event.target.checked)}
+            />
+            <span>Escaneos QR</span>
+          </label>
+        </div>
+      </div>
+
+      {error && <p className="manager-error" role="alert">{error}</p>}
+
+      {analytics && (
+        <>
+          <div className="analytics-kpis">
+            <article className="analytics-kpi-live">
+              <span>Personas en línea ahora</span>
+              <strong>{onlineVisitors}</strong>
+            </article>
+            <article>
+              <span>Personas en el período</span>
+              <div className="analytics-kpi-row">
+                <strong>{analytics.visitsTotal ?? 0}</strong>
+                <em className={`analytics-delta ${visitsDelta.cls}`}>{visitsDelta.text}</em>
+              </div>
+            </article>
+            <article>
+              <span>Escaneos QR en el período</span>
+              <div className="analytics-kpi-row">
+                <strong>{analytics.currentTotal ?? 0}</strong>
+                <em className={`analytics-delta ${qrDelta.cls}`}>{qrDelta.text}</em>
+              </div>
+            </article>
+            <article>
+              <span>Día con más actividad</span>
+              <strong>
+                {bestDay && ((bestDay.visitors ?? 0) + (bestDay.qrScans ?? 0)) > 0
+                  ? `${formatShortDate(bestDay.date)} (${bestDay.visitors} vis. / ${bestDay.qrScans} QR)`
+                  : '—'}
+              </strong>
+            </article>
+          </div>
+
+          <div className="analytics-legend">
+            {showVisitors && <span><i className="dot-visitors" /> Personas en el catálogo (únicas/día)</span>}
+            {showQr && <span><i className="dot-current" /> Escaneos QR por día</span>}
+            {loading && <span className="analytics-loading-tag">Actualizando...</span>}
+          </div>
+
+          <div className="analytics-chart-wrap" aria-label="Gráfica de personas y escaneos QR por fecha">
+            <div className="analytics-y-axis" aria-hidden="true">
+              {yTicks.map((tick, idx) => <span key={idx}>{tick}</span>)}
+            </div>
+            <div className="analytics-bars">
+              {series.map((item, idx) => {
+                const visitorsVal = item.visitors ?? 0
+                const qrVal = item.qrScans ?? 0
+                const visitorsHeight = Math.round((visitorsVal / maxVal) * 100)
+                const qrHeight = Math.round((qrVal / maxVal) * 100)
+                const showLabel = idx % labelStep === 0 || idx === series.length - 1
+                const tooltip = `${item.date} — Personas en el catálogo: ${visitorsVal} | Escaneos QR: ${qrVal}`
+                return (
+                  <div key={item.date} className="analytics-bar-col" title={tooltip}>
+                    <div className="analytics-bar-pair">
+                      {showVisitors && (
+                        <div
+                          className="analytics-bar is-visitors"
+                          style={{ height: `${visitorsVal > 0 ? Math.max(visitorsHeight, 4) : 0}%` }}
+                        >
+                          {visitorsVal > 0 && series.length <= 14 && <span className="analytics-bar-val is-visitors-val">{visitorsVal}</span>}
+                        </div>
+                      )}
+                      {showQr && (
+                        <div
+                          className="analytics-bar is-current"
+                          style={{ height: `${qrVal > 0 ? Math.max(qrHeight, 4) : 0}%` }}
+                        >
+                          {qrVal > 0 && series.length <= 14 && <span className="analytics-bar-val">{qrVal}</span>}
+                        </div>
+                      )}
+                    </div>
+                    <span className="analytics-x-label">{showLabel ? formatShortDate(item.date) : ''}</span>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+
+          {analytics.bySource.length > 0 && (
+            <div className="analytics-sources">
+              <h3>Comparativa de escaneos QR por origen en el período</h3>
+              <ul>
+                {analytics.bySource.map((src) => (
+                  <li key={src.source}>
+                    <span className="analytics-source-name">{src.source}</span>
+                    <div className="analytics-source-track">
+                      <div style={{ width: `${Math.round((src.total / maxSourceTotal) * 100)}%` }} />
+                    </div>
+                    <strong>{src.total}</strong>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </>
+      )}
+
+      {!analytics && loading && <p className="manager-empty">Cargando gráfica...</p>}
+    </section>
+  )
 }
 
 export default Manager

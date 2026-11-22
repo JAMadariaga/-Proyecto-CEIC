@@ -14,7 +14,7 @@ const { isAdmin, hasAssignedWorkshop, canManageWorkshop } = require('./authoriza
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-app.set('trust proxy', 1); 
+app.set('trust proxy', 1);
 
 const TALLERES = {
   'lavado-autos': 'Lavado de autos',
@@ -49,6 +49,22 @@ const ADMIN_NAME = process.env.ADMIN_NAME || 'Administrador';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const sessions = new Map();
+const VISITOR_TTL_MS = 45 * 1000;
+const MAX_TRACKED_VISITORS = 5000;
+const activeVisitors = new Map();
+let recordedVisitsDay = '';
+const recordedVisitsToday = new Set();
+
+const parseVisitorId = (raw) => {
+  const id = String(raw || '').trim();
+  return /^[a-zA-Z0-9_-]{8,64}$/.test(id) ? id : null;
+};
+
+const pruneVisitors = (now = Date.now()) => {
+  for (const [id, lastSeen] of activeVisitors) {
+    if (now - lastSeen > VISITOR_TTL_MS) activeVisitors.delete(id);
+  }
+};
 
 const hashPassword = (password) => {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -401,14 +417,14 @@ app.post('/api/admin/users', requireAdmin, async (req, res) => {
   const password = String(req.body?.password || '');
   const rawWorkshopId = req.body?.id_taller;
   const idTaller = rawWorkshopId === '' || rawWorkshopId == null ? null : parseId(rawWorkshopId);
-  
+
   if (!nombre || nombre.length > 100) return res.status(400).json({ error: 'El nombre es obligatorio (máx. 100 caracteres)' });
   if (!validEmail(correo)) return res.status(400).json({ error: 'El correo electrónico no es válido, debe tener el formato correcto (ejemplo@dominio.com)' });
   if (correo.length > 150) return res.status(400).json({ error: 'El correo electrónico no puede superar los 150 caracteres' });
   if (apellido && apellido.length > 100) return res.status(400).json({ error: 'El apellido no puede superar 100 caracteres' });
   if (password.length < 8) return res.status(400).json({ error: 'La contraseña inicial debe tener al menos 8 caracteres' });
   if (rawWorkshopId != null && rawWorkshopId !== '' && !idTaller) return res.status(400).json({ error: 'Taller no válido' });
-  
+
   try {
     if (idTaller) {
       const workshop = await tallerController.findById(idTaller);
@@ -432,7 +448,7 @@ app.put('/api/admin/users/:id', requireAdmin, async (req, res) => {
   const rawWorkshopId = req.body?.id_taller;
   const idTaller = rawWorkshopId === '' || rawWorkshopId == null ? null : parseId(rawWorkshopId);
   const password = String(req.body?.password || '');
-  
+
   if (!id) return res.status(400).json({ error: 'ID no válido' });
   if (!nombre || nombre.length > 100) return res.status(400).json({ error: 'El nombre es obligatorio (máx. 100 caracteres)' });
   if (!validEmail(correo)) return res.status(400).json({ error: 'El correo electrónico no es válido, debe tener el formato correcto (ejemplo@dominio.com)' });
@@ -440,7 +456,7 @@ app.put('/api/admin/users/:id', requireAdmin, async (req, res) => {
   if (apellido && apellido.length > 100) return res.status(400).json({ error: 'El apellido no puede superar 100 caracteres' });
   if (password && password.length < 8) return res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres' });
   if (rawWorkshopId != null && rawWorkshopId !== '' && !idTaller) return res.status(400).json({ error: 'Taller no válido' });
-  
+
   try {
     if (idTaller) {
       const workshop = await tallerController.findById(idTaller);
@@ -457,6 +473,11 @@ app.put('/api/admin/users/:id', requireAdmin, async (req, res) => {
       ? await usuarioController.updateWithPassword(id, userChanges, hashPassword(password))
       : await usuarioController.update(id, userChanges);
     if (!result.rowCount) return res.status(404).json({ error: 'Usuario no encontrado' });
+    if (password || !userChanges.activo) {
+      for (const [token, session] of sessions) {
+        if (session.role === 'user' && session.id === id) sessions.delete(token);
+      }
+    }
     const users = await usuarioController.list();
     res.json(users.rows.find((user) => user.id_usuario === id));
   } catch (err) {
@@ -688,8 +709,129 @@ app.get('/qr', async (req, res) => {
   res.redirect('/');
 });
 
+app.post('/api/presence', async (req, res) => {
+  const visitorId = parseVisitorId(req.body?.visitorId || req.query?.visitorId);
+  if (!visitorId) return res.status(400).json({ error: 'Identificador no válido' });
+  const now = Date.now();
+  pruneVisitors(now);
+  if (activeVisitors.size < MAX_TRACKED_VISITORS || activeVisitors.has(visitorId)) {
+    activeVisitors.set(visitorId, now);
+  }
+  const todayKey = new Date(now).toISOString().slice(0, 10);
+  if (recordedVisitsDay !== todayKey) {
+    recordedVisitsDay = todayKey;
+    recordedVisitsToday.clear();
+  }
+  if (!recordedVisitsToday.has(visitorId)) {
+    try {
+      await qrScanController.recordDailyVisit(visitorId);
+      if (recordedVisitsToday.size < MAX_TRACKED_VISITORS) {
+        recordedVisitsToday.add(visitorId);
+      }
+    } catch (err) {
+      console.error('Error al registrar visita diaria:', err);
+    }
+  }
+  res.status(204).end();
+});
+
+app.post('/api/presence/leave', (req, res) => {
+  const visitorId = parseVisitorId(req.body?.visitorId || req.query?.visitorId);
+  if (visitorId) activeVisitors.delete(visitorId);
+  res.status(204).end();
+});
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const formatIsoDate = (date) => date.toISOString().slice(0, 10);
+const parseIsoDate = (value) => {
+  if (!ISO_DATE_RE.test(String(value || ''))) return null;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return Number.isNaN(parsed.getTime()) || formatIsoDate(parsed) !== value ? null : parsed;
+};
+
+app.get('/api/admin/qr-analytics', requireAdmin, async (req, res) => {
+  try {
+    const today = new Date();
+    const defaultTo = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
+    const rawDays = Number(req.query.days);
+    const defaultSpan = [7, 14, 30, 90].includes(rawDays) ? rawDays : 7;
+    const defaultFrom = new Date(defaultTo.getTime() - (defaultSpan - 1) * 86400000);
+
+    const toDate = req.query.to ? parseIsoDate(req.query.to) : defaultTo;
+    const fromDate = req.query.from ? parseIsoDate(req.query.from) : defaultFrom;
+    if (!fromDate || !toDate) {
+      return res.status(400).json({ error: 'Formato de fecha no válido (usa YYYY-MM-DD)' });
+    }
+    if (fromDate > toDate) {
+      return res.status(400).json({ error: 'La fecha inicial no puede ser posterior a la fecha final' });
+    }
+    const spanDays = Math.round((toDate - fromDate) / 86400000) + 1;
+    if (spanDays > 365) {
+      return res.status(400).json({ error: 'El rango máximo permitido es de 365 días' });
+    }
+
+    const prevToDate = new Date(fromDate.getTime() - 86400000);
+    const prevFromDate = new Date(prevToDate.getTime() - (spanDays - 1) * 86400000);
+
+    const from = formatIsoDate(fromDate);
+    const to = formatIsoDate(toDate);
+    const prevFrom = formatIsoDate(prevFromDate);
+    const prevTo = formatIsoDate(prevToDate);
+    const source = String(req.query.source || '').trim().slice(0, 50) || null;
+
+    pruneVisitors();
+    const [currentSeries, previousSeries, currentVisits, previousVisits, bySource, sources] = await Promise.all([
+      qrScanController.dailySeries({ from, to, source }),
+      qrScanController.dailySeries({ from: prevFrom, to: prevTo, source }),
+      qrScanController.dailyVisitsSeries({ from, to }),
+      qrScanController.dailyVisitsSeries({ from: prevFrom, to: prevTo }),
+      qrScanController.countBySourceRange({ from, to }),
+      qrScanController.listSources(),
+    ]);
+
+    const currentTotal = currentSeries.rows.reduce((sum, row) => sum + row.total, 0);
+    const previousTotal = previousSeries.rows.reduce((sum, row) => sum + row.total, 0);
+    const changePct = previousTotal === 0
+      ? (currentTotal > 0 ? 100 : 0)
+      : Math.round(((currentTotal - previousTotal) / previousTotal) * 100);
+
+    const visitsTotal = currentVisits.rows.reduce((sum, row) => sum + row.total, 0);
+    const previousVisitsTotal = previousVisits.rows.reduce((sum, row) => sum + row.total, 0);
+    const visitsChangePct = previousVisitsTotal === 0
+      ? (visitsTotal > 0 ? 100 : 0)
+      : Math.round(((visitsTotal - previousVisitsTotal) / previousVisitsTotal) * 100);
+
+    res.json({
+      range: { from, to, days: spanDays },
+      previousRange: { from: prevFrom, to: prevTo, days: spanDays },
+      source: source || '',
+      sources: sources.rows.map((row) => row.source),
+      onlineVisitors: activeVisitors.size,
+      currentTotal,
+      previousTotal,
+      changePct,
+      visitsTotal,
+      previousVisitsTotal,
+      visitsChangePct,
+      series: currentSeries.rows.map((row, idx) => ({
+        date: row.date,
+        qrScans: row.total,
+        visitors: currentVisits.rows[idx]?.total ?? 0,
+        previousDate: previousSeries.rows[idx]?.date || null,
+        previousQrScans: previousSeries.rows[idx]?.total ?? 0,
+        previousVisitors: previousVisits.rows[idx]?.total ?? 0,
+      })),
+      bySource: bySource.rows,
+    });
+  } catch (err) {
+    console.error('Error al obtener analítica QR:', err);
+    res.status(500).json({ error: 'Error al obtener analítica QR' });
+  }
+});
+
 app.get('/api/admin/stats', requireAdmin, async (req, res) => {
   try {
+    pruneVisitors();
     const total = await qrScanController.count();
     const bySource = await qrScanController.countBySource();
     const totals = await pool.query(`
@@ -698,7 +840,12 @@ app.get('/api/admin/stats', requireAdmin, async (req, res) => {
         (SELECT COUNT(*) FROM usuarios WHERE activo = TRUE)::INTEGER AS users,
         (SELECT COUNT(*) FROM productos WHERE activo = TRUE)::INTEGER AS products
     `);
-    res.json({ ...totals.rows[0], qrScans: Number(total.rows[0].total), bySource: bySource.rows });
+    res.json({
+      ...totals.rows[0],
+      qrScans: Number(total.rows[0].total),
+      bySource: bySource.rows,
+      onlineVisitors: activeVisitors.size,
+    });
   } catch (err) {
     console.error('Error al obtener estadísticas:', err);
     res.status(500).json({ error: 'Error al obtener estadísticas' });

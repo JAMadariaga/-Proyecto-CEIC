@@ -542,7 +542,7 @@ body {
 .manager-content h2 { margin: 4px 0 17px; color: #1d4057; font-size: 19px; }
 .manager-notice { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 20px; padding: 11px 14px; border-left: 3px solid #41805a; background: #edf7ef; color: #315f40; }
 .manager-notice button, .manager-modal-heading button { border: 0; background: transparent; color: inherit; font-size: 22px; cursor: pointer; }
-.manager-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-bottom: 34px; }
+.manager-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 34px; }
 .manager-stats article { display: flex; align-items: center; justify-content: space-between; min-height: 100px; padding: 20px; border: 1px solid #dce2e5; border-top: 3px solid #e3b12b; background: #fff; }
 .manager-stats article span { color: #52616b; font-size: 14px; }
 .manager-stats article strong { color: #1c4e6b; font-size: 32px; }
@@ -605,6 +605,7 @@ body {
   .manager-side-bottom { display: flex; justify-content: flex-end; padding-top: 5px; }
   .manager-side-bottom a, .manager-side-bottom button { padding: 7px 9px; }
   .manager-topbar { min-height: 86px; }
+  .manager-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 560px) {

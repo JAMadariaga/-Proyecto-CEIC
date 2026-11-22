@@ -69,6 +69,16 @@ const initializeDatabase = async () => {
     )
   `);
 
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS catalog_visits (
+      visit_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      visitor_id VARCHAR(64) NOT NULL,
+      first_seen TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_seen TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (visit_date, visitor_id)
+    )
+  `);
+
 };
 
 module.exports = { pool, initializeDatabase };

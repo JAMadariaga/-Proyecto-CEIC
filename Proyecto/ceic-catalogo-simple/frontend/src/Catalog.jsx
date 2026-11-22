@@ -2,6 +2,21 @@ import { useEffect, useState } from 'react'
 import logo from '/logo.png'
 import { ICONOS_TALLER, iconoTaller, formatPrecio } from './talleres'
 
+const getVisitorId = () => {
+  try {
+    let id = localStorage.getItem('ceic_visitor_id')
+    if (!id) {
+      id = (typeof crypto !== 'undefined' && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+      localStorage.setItem('ceic_visitor_id', id)
+    }
+    return id
+  } catch {
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+  }
+}
+
 function Catalog() {
   const [products, setProducts] = useState([])
   const [workshops, setWorkshops] = useState([])
@@ -30,6 +45,41 @@ function Catalog() {
       })
       .then(setWorkshops)
       .catch(() => setWorkshops([]))
+  }, [])
+
+  useEffect(() => {
+    const visitorId = getVisitorId()
+    const sendHeartbeat = () => {
+      fetch('/api/presence', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ visitorId }),
+        keepalive: true,
+      }).catch(() => {})
+    }
+    const sendLeave = () => {
+      const url = `/api/presence/leave?visitorId=${encodeURIComponent(visitorId)}`
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon(url)
+      } else {
+        fetch(url, { method: 'POST', keepalive: true }).catch(() => {})
+      }
+    }
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') sendHeartbeat()
+    }
+
+    sendHeartbeat()
+    const interval = setInterval(sendHeartbeat, 20000)
+    document.addEventListener('visibilitychange', handleVisibility)
+    window.addEventListener('pagehide', sendLeave)
+
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', handleVisibility)
+      window.removeEventListener('pagehide', sendLeave)
+      sendLeave()
+    }
   }, [])
 
   const visibles =
